@@ -1,59 +1,204 @@
-# Carmine Rosato：支撑扫掠收复代理 v1
+# CarmineRosatoReclaimProxy sync-v223 适配与部署移交包｜更新至 2026-12-05
 
-## v2：五币与可配置空头扩展（2026-11-01）
+**本次核对：** 2026-12-05 00:16 JST（Asia/Tokyo）。本文对照参考移交包结构，将 `trader-strategy-list` v2 中的 `CarmineRosatoReclaimProxy` 适配至 `freq-trader-framework` 的 `sync-v223` 分支。它不是 Carmine Rosato 本人的订单流系统，也不是已通过 G0–G9 验证的策略。
 
-本节取代下方 v1 的固定 BTC/ETH 与只做多限制；原研究报告保留原始证据，不能把它当作新增空头规则的来源。
+## 1. 范围与重要边界
 
-- **用户设定**：默认 BTC、ETH、SOL、BNB、HYPE USDT 永续，由 `exchange.pair_whitelist` 完整名称列表统一控制。删去关闭、追加扩充；空列表关闭全部。交易所是否有该合约须核验，新增币使用框架 `_default` 保守估算。
-- **用户设定**：`fw_trade_direction` 为 `both`（默认）、`long` 或 `short`，只影响新开仓，已有仓位正常离场；同一合约不同时持有多空。两方向冲突时不入场。
-- **模型推断／示例值，未经市场验证**：刺破前20根最高价后阴线收回；SMA50不升、上影占整根至少50%、成交量>=前20根均量1.5倍。止损=当前高点×1.001；最低卖价=close×0.999；2R或8小时离场。不能据此宣称观察到吸收。
-- **用户设定**：支持 `fw_pair_directions` 按币种覆盖全局方向，例如 `{"HYPE/USDT:USDT":"long"}`；未写的币沿用全局。
-- 多头规则保留；空头真实止损在入场上方、盈利方向向下。资金费按成本保守处理，不假定空单一定收到资金费。开仓前由双向框架检查止损、预算、相关性、事件和最低卖价；风险阈值与3项压力情景不放宽。
-- Freqtrade 固定2026.10、Python>=3.12，必须安装新版双向框架；旧3fe6153基线不能执行本版空单。所有新方向/新币均需单独登记并完成G0-G9，不能继承v1收益或验证结论。
+- **目标：** 让另一个 agent 或运维人员在获授权的 `freq-trader-framework`（`sync-v223`）环境中，完整重建 `CarmineRosatoReclaimProxy` 的信号定义、适配改动、日内时间退出与风控约束。
+- **策略定位与边界：** 源文件自述为 **Causal OHLCV rejection proxy; does not observe absorption or trader identity**（`carmine_rosato/docs/RESEARCH.md` 与 `STRATEGY.md`）。本代理仅保留“15 分钟线刺破前 20 根极值后强力收回 + 影线 ≥ 50% + 成交量 ≥ 1.5× 前 20 根均量 + SMA50 5 根非逆势过滤 + 2R 或 8 小时退出”的 OHLCV 代理；**未实现**盘口买卖成交分类、被动吸收、补单/撤单追踪或被困交易者账户识别，也不包含实时盘中未收盘入场。所有数值均为**未验证示例值**。
+- **不含凭据与状态：** 不含 API 密钥、私钥、SQLite 数据库或实时持仓状态。
+
+## 2. 当前状态与 sync-v223 适配对照（非运行中快照）
+
+**当前运行状态：** 本策略当前**尚未部署运行**。从 `trader-strategy-list` v2 迁移至 `sync-v223` 的接口对照如下：
+
+| 对比项 | 原 `trader-strategy-list` v2（`e79e10fe`） | `sync-v223` 适配状态与改动 | 证据类型 |
+|---|---|---|---|
+| 策略类与周期 | `CarmineRosatoReclaimProxy`（`15m` 主周期） | 保持不变（`startup_candle_count=60`，`can_short=True`）；父类仍订阅全白名单 `1d` 数据用于相关性检查 | 已核验事实 |
+| `target_reached` 引用 | 从 `framework_base` 导入 `target_reached` | **`sync-v223` 已移除该导出**：改为策略内 `_target_reached(trade, current_rate, target_r)`，读取 `stop_px` 判定 2R 离场 | 已核验事实 |
+| `self.pair_enabled` | 调用父类 `self.pair_enabled(...)` | **`sync-v223` 无此方法**：改为 `_pair_enabled()`，支持静态白名单与全市场动态白名单 | 已核验事实 |
+| `self.filter_entry_signals` | 末尾调用 `self.filter_entry_signals(df, metadata)` | **`sync-v223` 无此方法**：直接返回 `df`，由 `FrameworkStrategy.advise_entry()` 处理计划编码与方向过滤 | 已核验事实 |
+| 风险限制 `fw_limits` | 依赖 `FW_DEFAULTS` | **`sync-v223` 必填**：必须显式填写 `risk_per_trade` 与 `max_open_risk` | 已核验事实 |
+
+## 3. 运行机制
+
+### 信号与退出
+
+- **周期与指标：** `15m` 主周期，`startup_candle_count = 60`；`prior_support` 与 `prior_resistance` 均采用 `shift(1).rolling(20)` 排除当前 K 线；`nonfalling = sma50 >= sma50.shift(5)`，`nonrising = sma50 <= sma50.shift(5)`。
+- **多头收回（`carmine_reclaim_proxy_v1`）：** `low < prior_support`、`close > prior_support`、`close > open`、`nonfalling`、下影占全振幅 `(min(open, close) - low) / (high - low) >= 0.5`、`volume >= 1.5 × prior_volume`（`prior_volume > 0`）。`fw_stop = low × 0.999`，`fw_entry_cap = close × 1.001`。
+- **空头拒绝（`carmine_short_proxy_v2`，研究扩展）：** `high > prior_resistance`、`close < prior_resistance`、`close < open`、`nonrising`、上影占全振幅 `>= 0.5`、`volume >= 1.5 × prior_volume`。`fw_stop = high × 1.001`，`fw_entry_cap = close × 0.999`。
+- **退出：** 无分批止盈；`strategy_exit()` 在达到 `2.0R` 时返回 `carmine_proxy_2R_long` / `carmine_proxy_2R_short`，或在持仓满 `8` 小时后返回 `carmine_proxy_time` 请求全平。具体以第 7 节源码为准。
+
+### 风控、定仓与输入
+
+- **必填风控（`fw_limits`）：** 须在配置中设定 `risk_per_trade` 与 `max_open_risk`。
+- **15 分钟窄止损过滤与费用敏感：** 长下/上影线 K 线的 `15m` 止损距离经常窄于框架 `stop_min_pct = 0.8%` 而被拒绝（需在 `base` 与 `stop_floor` 方案之间对比）；同时高换手短线对往返成本（`round_trip_cost` 0.16% 示例值）及滑点极度敏感。
+- **下单方式：** 默认 `fw_entry.mode = "auto"` 下走 `taker` 执行（受 `fw_entry_cap` 限制）。
+
+### 启动审计、执行记录与信号新鲜度
+
+- 沿用 `sync-v223` `fw_ops.py` 审计与执行记录；保留 `cost2x`、`delay1`、`stopslip` 压力方案及 `--timeframe-detail 1m` 回测粒度。
+
+## 4. 环境、部署与安全适配顺序
+
+1. 检出 `freq-trader-framework` `sync-v223`（Python `>= 3.12`、Freqtrade `2026.10`）。
+2. 复制第 7 节 `CarmineRosatoReclaimProxy.py` 到 `user_data/strategies/`。
+3. 下载 `15m`、`1d`、`1m` 数据，登记想法与样本外起点后运行 `s03ft research g0` 与 `s03ft research portfolio --all --idea <ID> --trials base,stop_floor`。
+4. 测试网/模拟盘前确认 `fw_limits` 已填与 `fw_testnet_only: true`。
+
+```bash
+s03ft doctor --research
+s03ft lab idea add --title "CarmineRosatoReclaimProxy-sync-v223" \
+  --hypothesis "15m支撑阻力刺破后放量长影线收回在扣费与8小时时间退出下存在正期望" \
+  --mechanism "短线流动性扫掠后的价格拒绝与均值恢复" \
+  --falsification "影线/放量过滤不优于普通收回，或扣费及三项压力后期望R<=0" \
+  --source carmine_rosato --ref "packs/carmine_rosato/docs/STRATEGY.md"
+s03ft research g0 --timerange 20250101-
+```
+
+## 5. 成交事件与通知接口
+
+- 接入 `sync-v223` 的 `monitor/run_monitor.py` 与 `S03_EXEC_LOG`；按交易所与结算币种区分，去重键含 `(exchange, trade_id, event_type)`。
+
+## 6. 依赖清单与文件校验（sync-v223 基线）
+
+| 文件 | SHA-256 |
+|---|---|
+| `user_data/strategies/CarmineRosatoReclaimProxy.py`（本文第 7 节适配版） | `26616cc5ded908d7dfaedb040da06976b7b544d80391cb77864905c5503bf74d` |
+| `user_data/strategies/framework_base.py`（`sync-v223`） | `97478ff5ff60ec387793752356777d29f14ccbab53ac0bac5dc6354ebb624088` |
+| `user_data/strategies/fw_assets.py`（`sync-v223`） | `652b27f26a5e1152ce516c612a1c1606cf1bf61e5822f36e1cb846ae0954470a` |
+| `user_data/strategies/fw_entry.py`（`sync-v223`） | `9e303bf69823cc40d433901ba0b9665a75dc57d0f3e8d2941c76a099747f1db7` |
+| `user_data/strategies/fw_ops.py`（`sync-v223`） | `9957ba441834076d2f2d1b82b57b76ca93c5e51d1535616648dd37406936969e` |
+| `user_data/strategies/fw_venue.py`（`sync-v223`） | `2328ddbb51a11529973a8fc71989f662450acafab01ac90fb757e4ed6be1035f` |
+| `user_data/config.json`（`sync-v223`） | `0ba4ce10399d890c004f42a5133a5e6f1d1c59d0ac01b34a367e46c9e62b79b9` |
+
+## 7. 精确代码与配置模板附录（sync-v223 适配版）
+
+### 策略源码：`user_data/strategies/CarmineRosatoReclaimProxy.py`
+
+```python
+"""Causal OHLCV rejection proxy adapted for freq-trader-framework sync-v223.
+
+Does not observe absorption, order flow or trader identity; unvalidated research proxy.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+from datetime import timedelta
+
+import numpy as np
+from pandas import DataFrame
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from framework_base import FrameworkStrategy  # noqa: E402
 
 
-## v1 多头规格存档（历史，不适用本版币种及方向限制）
+def _target_reached(trade, current_rate: float, target_r: float) -> bool:
+    stop = trade.get_custom_data("stop_px")
+    if stop is None or not math.isfinite(float(stop)):
+        return False
+    stop_px = float(stop)
+    if getattr(trade, "is_short", False):
+        if trade.open_rate >= stop_px:
+            return False
+        target = trade.open_rate - target_r * (stop_px - trade.open_rate)
+        return current_rate <= target
+    if trade.open_rate <= stop_px:
+        return False
+    target = trade.open_rate + target_r * (trade.open_rate - stop_px)
+    return current_rate >= target
 
 
-日期：2026-11-01。想法 key：`carmine_rosato`；尚未注册目标研究库的 id。复制到框架后先登记，再选定样本外起点。本规格先于代码编写。
+class CarmineRosatoReclaimProxy(FrameworkStrategy):
+    timeframe = "15m"
+    startup_candle_count = 60
+    can_short = True
+    framework_params = {}
+    support_bars = 20
+    volume_multiple = 1.5
+    wick_fraction = 0.5
+    stop_buffer = 0.001
+    cap_buffer = 0.001
+    target_r = 2.0
 
-## 依据和不能冒充的内容
+    def _pair_enabled(self, pair: str | None) -> bool:
+        """Static whitelist when non-empty; allow dynamic pairlists (e.g. VolumePairList) when empty."""
+        if not pair:
+            return False
+        config = getattr(self, "config", None) or {}
+        exchange = config.get("exchange") or {}
+        whitelist = exchange.get("pair_whitelist") or []
+        return pair in whitelist if whitelist else True
 
-**来源方观点**：既有研究 `RESEARCH.md` 根据 WOR EP.91 字幕，L430–514 与 L1301–1376 描述先找到技术位置，再观察主动卖出是否被承接；L1265–1291 关注被困交易者，L309–328 讨论失效止损和潜在赢家约为输家两倍。本人不一定等固定 K 线收盘，本代理则必须等收盘以形成可复测数据。
+    def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        df["prior_support"] = df.low.shift(1).rolling(self.support_bars).min()
+        df["prior_volume"] = df.volume.shift(1).rolling(20).mean()
+        span = (df.high - df.low).replace(0, np.nan)
+        df["lower_wick_fraction"] = (df[["open", "close"]].min(axis=1) - df.low) / span
+        df["sma50"] = df.close.rolling(50).mean()
+        df["nonfalling"] = df.sma50 >= df.sma50.shift(5)
+        df["prior_resistance"] = df.high.shift(1).rolling(self.support_bars).max()
+        df["upper_wick_fraction"] = (df.high - df[["open", "close"]].max(axis=1)) / span
+        df["nonrising"] = df.sma50 <= df.sma50.shift(5)
+        return df
 
-**模型推断**：用“跌破历史支撑后收回、下影显著、成交量放大”作为价格拒绝的候选条件。OHLCV 不含 bid/ask 成交、补撤单或账户身份，因此不能证明吸收、被困空头或真实订单流反转。这是一个可以被否定的加密价格代理，非 Carmine 原版系统。
+    def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        df["enter_short"] = 0
+        df["enter_long"], df["enter_tag"] = 0, ""
+        df["fw_stop"], df["fw_entry_cap"] = np.nan, np.nan
+        if not self._pair_enabled(metadata.get("pair")):
+            return df
+        cond = ((df.low < df.prior_support) & (df.close > df.prior_support)
+                & (df.close > df.open) & df.nonfalling
+                & (df.lower_wick_fraction >= self.wick_fraction)
+                & (df.prior_volume > 0) & (df.volume >= self.volume_multiple * df.prior_volume))
+        df.loc[cond, ["enter_long", "enter_tag"]] = [1, "carmine_reclaim_proxy_v1"]
+        df.loc[cond, "fw_stop"] = df.loc[cond, "low"] * (1 - self.stop_buffer)
+        df.loc[cond, "fw_entry_cap"] = df.loc[cond, "close"] * (1 + self.cap_buffer)
+        short = ((df.high > df.prior_resistance) & (df.close < df.prior_resistance)
+                 & (df.close < df.open) & df.nonrising
+                 & (df.upper_wick_fraction >= self.wick_fraction)
+                 & (df.prior_volume > 0) & (df.volume >= self.volume_multiple * df.prior_volume))
+        df.loc[short, ["enter_short", "enter_tag"]] = [1, "carmine_short_proxy_v2"]
+        df.loc[short, "fw_stop"] = df.loc[short, "high"] * (1 + self.stop_buffer)
+        df.loc[short, "fw_entry_cap"] = df.loc[short, "close"] * (1 - self.cap_buffer)
+        # FrameworkStrategy.advise_entry applies plan encoding and direction checks.
+        return df
 
-## 适用范围和数据
+    def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        dataframe["exit_long"], dataframe["exit_short"] = 0, 0
+        return dataframe
 
-类 `CarmineRosatoReclaimProxy`，15m OHLCV，UTC。严格仅 BTC/USDT:USDT、ETH/USDT:USDT，多头。需要至少 60 根有效历史。框架仍订阅原白名单日线进行相关性检查；不改白名单、dry_run、杠杆、仓位及新闻规则。无外部 L2 文件，不把其他交易所盘口拼入当前品种。
+    def strategy_exit(self, pair, trade, current_time, current_rate, last_row):
+        if _target_reached(trade, current_rate, self.target_r):
+            return "carmine_proxy_2R_short" if getattr(trade, "is_short", False) else "carmine_proxy_2R_long"
+        if current_time - trade.open_date_utc >= timedelta(hours=8):
+            return "carmine_proxy_time"
+        return None
+```
 
-## 因果入场规则
+### 配置覆盖模板（叠加于 `sync-v223` 对应 `user_data/config*.json`）
 
-支撑是**此前**20 根 low 最小值，当前 K 不参与形成该支撑。当前 low 严格跌破支撑，close 严格收复支撑且 close>open。下影占全范围至少 50%，范围为正；下影为 min(open,close)−low。当前 volume 至少此前20根平均的1.5倍，且平均为正。50根简单均线不低于五根之前，避免完全无过滤地逆势接刀。
+```json
+{
+  "strategy": "CarmineRosatoReclaimProxy",
+  "fw_limits": {
+    "risk_per_trade": null,
+    "max_open_risk": null,
+    "corr_threshold": null,
+    "max_hold_days": null
+  },
+  "fw_trade_direction": "both",
+  "fw_pair_directions": {}
+}
+```
 
-所有特征使用截至信号收盘的 K 线。信号产生后按父类正常下一次入场流程处理。不是盘中低点买入，不回填到影线最低处。每个满足条件的独立扫掠均可发候选；父类持仓和冷却决定是否执行，不发空头。
+## 8. 证伪条件、未实现项与外部前提
 
-## 绝对止损与退出
-
-`fw_stop = signal_low × (1−0.001)`；`fw_entry_cap=signal_close×1.001`。均为示例参数。止损计划由父类绑定，距离不合格时执行原 skip／floor 护栏，策略不为增加交易而放宽。成交更优时父类 widen 和边界取整可能改变 stop_px，不能宣称最终止损永远停在原影线下。
-
-持仓绑定 `stop_px` 后，采样 `current_rate >= open_rate + 2×(open_rate−stop_px)` 请求全平。R 是价格风险，不乘杠杆；净收益受费用、滑点与资金费影响。另在持有8小时后请求退出（研究者的日内时间代理，不是本人日内截止时刻）。没有 DCA、保本、分批。框架无效止损、止损穿越、最长持有等退出优先。
-
-## 参数与风险边界
-
-| 参数 | 值 | 来源 |
-|---|---|---|
-| 支撑窗口 | 20 根15m | 未验证示例 |
-| 相对成交量 | 1.5 倍／20根 | 未验证示例，不是主动卖盘量 |
-| 下影比例 | 0.5 | 未验证示例 |
-| 平缓方向过滤 | SMA50，比较5根前 | 未验证示例 |
-| 止损缓冲／入场上限 | 各0.1% | 未验证示例 |
-| 目标／时间退出 | 2价格R／8小时 | 简化风险思想＋研究者示例 |
-
-`framework_params={}`。原框架全部成本、风险、强平距离、关联持仓、止损距离及事件限制原样继承。保留 cost2x、delay1、stopslip。很多15m止损小于默认0.8%而被拒绝是预期局限，不能用全量候选数冒充成交数。
-
-## 证伪与待补数据
-
-检验收复条件、影线过滤、成交量过滤是否在独立样本提高净期望，而不只提高胜率；比较不同趋势环境、费用比例、漏单率。若成本后期望不正，或优势仅来自少数牛市，就拒绝本代理。不得由代理失败推导本人实际订单流方法无效。
-
-若以后升级真正吸收策略，需要同一场所逐笔成交、买卖分类、盘口历史、统一时间同步、执行仿真和外部数据版本指纹；当前没有这些资料。G0/G7、组合回测和样本外、模拟与实盘均尚未完成，见 TESTING.md 和 VALIDATION.md。
+- **证伪条件：** 扣费与三项压力后净期望 R ≤ 0；15 分钟止损大多低于 `0.8%` 下限导致有效交易过少；或优势仅存在于特定高波动单边期。不能以本 OHLCV 代理证伪交易员本人的订单流能力。
+- **未实现项：** L2 盘口、主动买卖成交量（Delta/Footprint）、补撤单与日内美股期货交易时段未实现。
+- **外部前提：** 同 `sync-v223` 要求；本文件不批准任何主网实盘。

@@ -1,127 +1,271 @@
-# Trader Mayne：从交易风格到可检验策略（研究规格 v1）
+# TraderMayneWeeklyHL sync-v223 适配与部署移交包｜更新至 2026-12-05
 
-## v2：五币与可配置空头扩展（2026-11-01）
+**本次核对：** 2026-12-05 00:16 JST（Asia/Tokyo）。本文对照参考移交包结构，将 `trader-strategy-list` v2 中的 `TraderMayneWeeklyHL` 适配至 `freq-trader-framework` 的 `sync-v223` 分支。它不是 Trader Mayne 本人的原版系统，也不是已通过 G0–G9 研究门槛的策略；此前旧分支上的有限 G0 抽查仅属 v1 历史，不能沿用于当前双向版本与 `sync-v223`。
 
-本节取代下方 v1 的固定 BTC/ETH 与只做多限制；原研究报告保留原始证据，不能把它当作新增空头规则的来源。
+## 1. 范围与重要边界
 
-- **用户设定**：默认 BTC、ETH、SOL、BNB、HYPE USDT 永续，由 `exchange.pair_whitelist` 完整名称列表统一控制。删去关闭、追加扩充；空列表关闭全部。交易所是否有该合约须核验，新增币使用框架 `_default` 保守估算。
-- **用户设定**：`fw_trade_direction` 为 `both`（默认）、`long` 或 `short`，只影响新开仓，已有仓位正常离场；同一合约不同时持有多空。两方向冲突时不入场。
-- **模型推断／示例值，未经市场验证**：日线已确认摆动高点/低点均下移且收盘低于最后高点；周一至周三期间周内累计高点低于最后已确认日线高点、但高于周开；阴线首次收盘跌破前6小时最低价。使用完整周起点、每方向每周只取首个候选。止损=截至信号时周高×1.001，最低卖价=close×0.999；2R全平。
-- **用户设定**：支持 `fw_pair_directions` 按币种覆盖全局方向，例如 `{"HYPE/USDT:USDT":"long"}`；未写的币沿用全局。
-- 多头规则保留；空头真实止损在入场上方、盈利方向向下。资金费按成本保守处理，不假定空单一定收到资金费。开仓前由双向框架检查止损、预算、相关性、事件和最低卖价；风险阈值与3项压力情景不放宽。
-- Freqtrade 固定2026.10、Python>=3.12，必须安装新版双向框架；旧3fe6153基线不能执行本版空单。所有新方向/新币均需单独登记并完成G0-G9，不能继承v1收益或验证结论。
+- **目标：** 让另一个 agent 或运维人员在获授权的 `freq-trader-framework`（`sync-v223`）环境中，完整重建 `TraderMayneWeeklyHL` 的信号定义、适配改动、风控约束、模拟/测试网配置与部署审计顺序。
+- **策略定位与边界：** 源文件自述为 **Mayne-inspired research proxy, not his disclosed system**（`trader_mayne/docs/RESEARCH.md` 与 `STRATEGY.md`）。本代理仅保留“高周期结构 + 周初（UTC 周一至周三）更高低点/更低高点回调 + 小时线恢复突破”的 OHLCV 机械化结构；**未实现**订单块（Order Blocks）、FVG、流动性扫掠（liquidity sweeps）精确定义、周线独立过滤、周期抄底或现货长期配置。所有数值阈值均为**未验证示例值**。
+- **环境与资金口径：** `sync-v223` 默认 `config.json` 与 `config-sim-*.json` 均为 `dry_run=true`（本地回测/模拟）；官方模拟盘（`config-testnet-binance.json`、`config-testnet-hyperliquid.json` 等）为 `dry_run=false` 且强制开启 `"fw_testnet_only": true`（由 `fw_venue.py` 校验只连测试网端点，禁止改为实盘）。Binance 测试环境使用测试 USDT，Hyperliquid 使用测试 USDC，盘口深度、资金费率周期与止损订单类型不可视为同条件。
+- **不含凭据与状态：** 本文不含任何 API 密钥、钱包私钥、现有持仓数据库或交易所状态。严禁将多套并行实例指向同一 SQLite 数据库或同一账户而未做风险隔离。
+
+## 2. 当前状态与 sync-v223 适配对照（非运行中快照）
+
+**当前运行状态：** 本策略当前**尚未部署运行**（不存在在线 systemd 进程、实盘/测试网持仓或 SQLite 账本）。以下列出从 `trader-strategy-list` v2（原框架基线 `e79e10fe`）迁移到 `freq-trader-framework` `sync-v223` 的接口与运行差异：
+
+| 对比项 | 原 `trader-strategy-list` v2（`e79e10fe`） | `sync-v223` 适配状态与改动 | 证据类型 |
+|---|---|---|---|
+| 策略类与周期 | `TraderMayneWeeklyHL`（`1h` 主周期 + `@informative("1d")`） | 保持不变（`startup_candle_count=240`，`can_short=True`） | 已核验事实 |
+| `target_reached` 引用 | 从 `framework_base` 导入 `target_reached` | **`sync-v223` 已移除该导出**：改为策略内局部 `_target_reached(trade, current_rate, target_r)`，读取 `trade.get_custom_data("stop_px")` 计算 2R | 已核验事实 |
+| `self.pair_enabled` | 调用父类 `self.pair_enabled(...)` | **`sync-v223` 无此方法**：改为参照 `sync-v223` `MartinLukPullback.py` 实现 `_pair_enabled()`（静态白名单检查；空列表全市场配置返回 `True`） | 已核验事实 |
+| `self.filter_entry_signals` | 末尾调用 `self.filter_entry_signals(df, metadata)` | **`sync-v223` 无此方法**：`populate_entry_trend()` 直接返回原始 `df`，由 `FrameworkStrategy.advise_entry()` 统一编码 `enter_tag` 并按 `fw_trade_direction` / `fw_pair_directions` 过滤方向 | 已核验事实 |
+| 风险限制 `fw_limits` | 依赖 `FW_DEFAULTS` 内置示例值（0.5% / 1.5% / 0.8 / 30d） | **`sync-v223` 无默认值（全 `None`）**：`risk_per_trade` 与 `max_open_risk` 必须在配置文件 `fw_limits` 填写，否则 `bot_start()` 拒绝启动；`corr_threshold` 与 `max_hold_days` 默认关闭 | 已核验事实 |
+| 最大并行持仓 | 原框架默认 `max_open_trades = 3` | `sync-v223` 各配置默认 `max_open_trades = -1`（受 `max_open_risk` 总风险约束）；如需限制笔数须在配置显式设定 | 已核验事实 |
+| 运行配置快照 | 无线上实例 | 待用户配置 `fw_limits` 并选定 `config.json` / `config-sim-*.json` / `config-testnet-*.json` 后启动 | 未知（未运行） |
+
+## 3. 运行机制
+
+### 信号与退出
+
+- **周期与预热：** `1h` 主周期，启动需要 `240` 根 `1h` K 线；`@informative("1d")` 日线结构需 `pivot_radius = 2`（严格左右各 2 根确认，确认后才在当日收盘暴露 `last_high` / `last_low` / `previous_high` / `previous_low`，绝不回填历史拐点）。
+- **多头信号（`mayne_weekly_hl_v1`）：** 日线 `bull_structure_1d == 1`（`last_high > previous_high`、`last_low > previous_low` 且 `close > last_low`）；UTC 周内必须包含周一 `00:00` 起始 K 线（`full_week_start`）；当前 K 线开盘与收盘均在周一至周三（`early_week`）；本周累计 `week_low < week_open` 且 `week_low > last_low_1d`；小时收盘首次突破此前 `6` 根 `high` 最大值、收阳且 `volume > 0`。同周仅取首个合格候选；`fw_stop = week_low × 0.999`，`fw_entry_cap = close × 1.001`。
+- **空头信号（`mayne_weekly_lh_v2`，v2 研究扩展，未经本人规则背书）：** 日线 `bear_structure_1d == 1`（`last_high < previous_high`、`last_low < previous_low` 且 `close < last_high`）；`full_week_start` 且 `early_week`；`week_high > week_open` 且 `week_high < last_high_1d`；小时收盘首次跌破此前 `6` 根 `low` 最小值、收阴且 `volume > 0`。同周仅取首个合格候选；`fw_stop = week_high × 1.001`，`fw_entry_cap = close × 0.999`。
+- **退出：** `populate_exit_trend` 不主动发退出信号，无 `take_profit_legs` 分批；`strategy_exit()` 读取已绑定的 `stop_px`，当价格达到 `2.0R`（多头 `mayne_2R_long`、空头 `mayne_2R_short`）时请求全平。因为依赖 Freqtrade 轮询与扣费/资金费，实际净 R 不等于 `2.0`。具体条件以第 7 节完整源码为准。
+
+### 风控、定仓与输入
+
+- **必填风控参数（`fw_limits`，用户设定）：** `sync-v223` 中 `FW_DEFAULTS` 的 `risk_per_trade`、`max_open_risk`、`corr_threshold`、`max_hold_days` 均为 `None`。启动前必须在配置 `"fw_limits"` 显式设定 `risk_per_trade` 与 `max_open_risk`（例如回测前先用 `s03ft lab limits` 测量，但测量值不是建议值）；`corr_threshold`（建议如多币并行时自行设定）与 `max_hold_days`（如 `30`）按需要决定是否开启。
+- **继承框架护栏（示例值）：** 止损距离 `stop_min_pct = 0.8%`、`stop_max_pct = 3.0%`、`stop_min_mode = "skip"`、`better_fill_policy = "widen"`、`max_position_leverage = 30`、`liq_to_stop_multiple = 3.0`、`round_trip_cost = 0.0016`、`funding_est = 0.003`、`funding_cap_frac_of_stop = 0.2`。单仓名义价值不超过权益 1 倍。
+- **策略特有结构约束：** 周内累计 `week_low` / `week_high` 距离入场价在周中可能超过 `3.0%` 上限而被框架护栏拒绝，这是预期保护行为，不得放宽 `stop_max_pct` 凑单。
+- **入场下单模式（`fw_entry`）：** 策略未写入 `fw_entry_price` / `fw_entry_mode`，在 `sync-v223` 默认 `"fw_entry": {"mode": "auto"}` 下以 `taker` 方式（受 `fw_entry_cap` 与 `custom_price_max_distance_ratio = 0.05` 限制）提交；3 分钟未成交由框架撤单。
+- **交易所端止损与事件守卫：** Binance 支持 `stoploss: "market"`（触发按 `mark`），Hyperliquid 仅支持 `stoploss: "limit"`（跳空时靠框架 `fw_stop_crossed` 市价兜底）。实盘/测试网默认开启宏观事件日历守卫（`S03_EVENTS_FILE`）与新闻守卫（`S03_NEWS_FILE`）。
+
+### 启动审计、执行记录与信号新鲜度
+
+- **`sync-v223` 内置运维审计（`fw_ops.py`）：** 启动时 `bot_start()` 调用 `version_info()` 打印策略/框架代码哈希与最终生效参数哈希；成交后 `_bind_stop()` 写入 `fw_version`、`fw_plan`、`fw_init_risk` 到交易自定义数据；`order_filled()` 写入 `exec_entry` / `exec_exit`（设置 `S03_EXEC_LOG` 时追加 JSONL）；交易所端止损缺失超过 `stop_missing_exit_sec = 60` 秒触发 `fw_no_exchange_stop` 市价离场。
+- **信号新鲜度与压力方案：** 默认 `ignore_buying_expired_candle_after = 0`（沿用 Freqtrade 默认），`unfilledtimeout.entry = 60` 分钟硬上限。研究回测必须保留 `cost2x`、`delay1`、`stopslip` 全部三项压力方案，且推荐 `--timeframe-detail 1m`（回测时若仅用 1h 无法反映同小时内止损与 2R 的先后顺序）。
+
+## 4. 环境、部署与安全适配顺序
+
+1. **环境准备：** 在独立目录或隔离主机准备 Python `>= 3.12`、Freqtrade `2026.10`、CCXT、pandas；克隆 `freq-trader-framework` 并检出 `sync-v223` 分支，执行 `pip install -e ".[trade,test]"`。
+2. **文件部署与独立状态：** 将第 7 节 `TraderMayneWeeklyHL.py` 复制到 `user_data/strategies/TraderMayneWeeklyHL.py`，与 `sync-v223` 自带的 `framework_base.py`、`fw_*.py` 同目录放置。为不同交易所/测试账户建独立 SQLite DB 与日志路径，严禁两进程共享同一数据库。
+3. **研究登记与回测先行（强制顺序）：**
+   - 登记想法与样本外起点：`s03ft lab idea add ...` → `s03ft lab idea holdout --id <ID> --start <YYYYMMDD>`。
+   - 下载含 `1d`（相关性与日线结构）、`1h`（信号）、`1m`（撮合明细）的历史数据，运行 `s03ft research g0` 与 `s03ft research portfolio --all --idea <ID> --trials base,stop_floor`。
+4. **模拟盘与测试网切换：**
+   - 本地无密钥模拟：`s03ft sim pairs --exchange okx` → `s03ft sim data ...` → 传入含 `fw_limits` 的配置后运行 `s03ft sim backtest` / `sim dryrun`。
+   - 官方测试网：配置仅放 `0600` env 文件；运行 `s03ft testnet check --exchange <binance|hyperliquid> --online` 验证端点；确认 `fw_testnet_only: true` 与 `fw_limits` 已填后启动。实盘配置默认 `initial_state: "paused"`，需人工 `/start` 恢复开仓。
+
+```bash
+# 只读自检与研究验证示例命令
+s03ft doctor --research
+s03ft lab idea add --title "TraderMayneWeeklyHL-sync-v223" \
+  --hypothesis "日线结构过滤下的周初回调恢复在主流永续存在净正期望" \
+  --mechanism "高周期趋势延续中的周初流动性回撤与结构确认" \
+  --falsification "扣费与三项压力后样本外期望R<=0或主要收益来自单一牛市" \
+  --source trader_mayne --ref "packs/trader_mayne/docs/STRATEGY.md"
+s03ft research g0 --timerange 20250101-
+```
+
+## 5. 成交事件与通知接口
+
+- `sync-v223` 通过 `monitor/run_monitor.py alerts` 监控告警、通过 `monitor/run_monitor.py gate`（`127.0.0.1:8765`）提供只读 `/status` 与 `/pause` 代理，配合 `deploy/ft-api.json` 的 webhook 与 `S03_EXEC_LOG` 记录 `entry_fill` / `exit_fill`。
+- 若接入参考移交包同款外部通知链路，必须按交易所与结算单位（Binance `USDT` vs Hyperliquid `USDC`）严格区分字段，去重键至少包含 `(exchange, trade_id, event_type)`，不得虚构标记价或强平价；通知模块故障不得影响 Freqtrade 止损与退出逻辑。
+
+## 6. 依赖清单与文件校验（sync-v223 基线）
+
+下列 `sync-v223` 框架文件哈希为本次对 `freq-trader-framework/tree/sync-v223` 实测计算值；`TraderMayneWeeklyHL.py` 为第 7 节适配文件对应哈希（复制到目标仓库后可用 `sha256sum` 复核）：
+
+| 文件 | SHA-256 |
+|---|---|
+| `user_data/strategies/TraderMayneWeeklyHL.py`（本文第 7 节适配版） | `41ba524628ab1eefa8c9e1627fb1eb23a5a33b22d6a584e5dff00ba5aabbd894` |
+| `user_data/strategies/framework_base.py`（`sync-v223`） | `97478ff5ff60ec387793752356777d29f14ccbab53ac0bac5dc6354ebb624088` |
+| `user_data/strategies/fw_assets.py`（`sync-v223`） | `652b27f26a5e1152ce516c612a1c1606cf1bf61e5822f36e1cb846ae0954470a` |
+| `user_data/strategies/fw_entry.py`（`sync-v223`） | `9e303bf69823cc40d433901ba0b9665a75dc57d0f3e8d2941c76a099747f1db7` |
+| `user_data/strategies/fw_news.py`（`sync-v223`） | `bb6485d1d36cfd197712084dfcabaa73411a0e946561710b1cd7dbb651b2e088` |
+| `user_data/strategies/fw_ops.py`（`sync-v223`） | `9957ba441834076d2f2d1b82b57b76ca93c5e51d1535616648dd37406936969e` |
+| `user_data/strategies/fw_sessions.py`（`sync-v223`） | `91d139da0c867599fdd2b8fb1bc810e9a33cfb20d7797422483d85fbbe797c1d` |
+| `user_data/strategies/fw_venue.py`（`sync-v223`） | `2328ddbb51a11529973a8fc71989f662450acafab01ac90fb757e4ed6be1035f` |
+| `user_data/config.json`（`sync-v223` 默认模板） | `0ba4ce10399d890c004f42a5133a5e6f1d1c59d0ac01b34a367e46c9e62b79b9` |
+| `user_data/config-testnet-binance.json`（`sync-v223`） | `69e39a27e3a8e1076beae89ec073e2ad7c8318181dc22aa8978a91924f289e9c` |
+| `user_data/config-testnet-hyperliquid.json`（`sync-v223`） | `4df6f47992d2992196e1af701f772b79eb8b9304908fc9924236d4e031033057` |
+
+## 7. 精确代码与配置模板附录（sync-v223 适配版）
+
+### 策略源码：`user_data/strategies/TraderMayneWeeklyHL.py`
+
+```python
+"""Trader Mayne-inspired research proxy adapted for freq-trader-framework sync-v223.
+
+Not Mayne's disclosed system or validated for live trading. Spec: docs/TraderMayneWeeklyHL.md.
+All thresholds are unvalidated examples; fw_limits must be configured in config*.json.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+import pandas as pd
+from pandas import DataFrame
+from freqtrade.strategy import informative
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from framework_base import FrameworkStrategy  # noqa: E402
 
 
-## v1 多头规格存档（历史，不适用本版币种及方向限制）
+def _target_reached(trade, current_rate: float, target_r: float) -> bool:
+    stop = trade.get_custom_data("stop_px")
+    if stop is None or not math.isfinite(float(stop)):
+        return False
+    stop_px = float(stop)
+    if getattr(trade, "is_short", False):
+        if trade.open_rate >= stop_px:
+            return False
+        target = trade.open_rate - target_r * (stop_px - trade.open_rate)
+        return current_rate <= target
+    if trade.open_rate <= stop_px:
+        return False
+    target = trade.open_rate + target_r * (trade.open_rate - stop_px)
+    return current_rate >= target
 
 
-原规格日期：2026-10-30；本库整理：2026-11-01。框架基线：`3fe6153ccec5eb0598ce3dbf2e38ea0bc79ce90c`（v2.12）。历史登记 `I-20261030-001` 仅属于上一轮研究副本，已停留 backtesting，没有批准上线；本库不复制其登记簿，新研究副本须重新生成实际 id。原规格先于插件编写。所有新增策略参数均为**示例值，未经市场数据验证**。
+def confirmed_structure(dataframe: DataFrame, radius: int = 2) -> DataFrame:
+    """Record each strict pivot at its confirmation time, never at the historical pivot."""
+    df = dataframe.copy()
+    for field, high in (("high", True), ("low", False)):
+        series = df[field]
+        candidate = series.shift(radius)
+        left = series.shift(radius + 1).rolling(radius)
+        right = series.rolling(radius)
+        valid = ((candidate > left.max()) & (candidate > right.max()) if high else
+                 (candidate < left.min()) & (candidate < right.min()))
+        event = candidate.where(valid)
+        df[f"pivot_{field}"] = event
+        df[f"last_{field}"] = event.ffill()
+        df[f"previous_{field}"] = event.ffill().shift(1).where(valid).ffill()
+    df["bull_structure"] = (
+        (df["last_high"] > df["previous_high"])
+        & (df["last_low"] > df["previous_low"])
+        & (df["close"] > df["last_low"])
+    ).astype(int)
+    df["bear_structure"] = ((df["last_high"] < df["previous_high"])
+                            & (df["last_low"] < df["previous_low"])
+                            & (df["close"] < df["last_high"])).astype(int)
+    return df
 
-## 1. 研究结论与资料依据
 
-**来源方观点**：Mayne 的主线是高周期价格结构、支撑阻力、区间和流动性扫掠；以日／周方向组织交易，减少低周期操作，事前定义失效并控制风险。他在 WOR EP.104 说希望捕捉一周的更高低点，经验上经常发生在周一至周三，同时明确不是固定日期。固定止损与 2R 是他给初学者的简化管理建议，不能称为他全部账户的永久规则。
+class TraderMayneWeeklyHL(FrameworkStrategy):
+    timeframe = "1h"
+    startup_candle_count = 240
+    can_short = True
+    framework_params = {}  # Deliberately inherit all framework risk/venue settings.
+    pivot_radius = 2
+    recovery_hours = 6
+    stop_buffer = 0.001
+    entry_cap_buffer = 0.001
+    target_r = 2.0
 
-**已核验事实**：用户提供的 EP.104 字幕 L228–241 谈减少交易、日线／周线；L401–467 谈事前止损止盈及想法失效；L1250–1338 谈周初 higher low 与日线加小时线；L1383–1423 谈 BTC 日／周结构；L744–790 是 R 与风险的举例。原研究报告保存在本包 [RESEARCH.md](RESEARCH.md)。原字幕文件为 `[English] Trader Mayne Real Millionaire Crypto Trader Shares Market Secrets For 2024  WOR Podcast EP.104 [DownSub.com].txt`，行号针对该文件。
+    def _pair_enabled(self, pair: str | None) -> bool:
+        """Static whitelist when non-empty; allow dynamic pairlists (e.g. VolumePairList) when empty."""
+        if not pair:
+            return False
+        config = getattr(self, "config", None) or {}
+        exchange = config.get("exchange") or {}
+        whitelist = exchange.get("pair_whitelist") or []
+        return pair in whitelist if whitelist else True
 
-**已核验事实／来源方观点**：本人官网 <https://www.tradermayne.com/home> 自述采用 price action、support/resistance、ranges、liquidity sweeps。访谈发布方 <https://www.chartacademy.com/instructors/trader-mayne> 也归纳其高周期、周初更高低点与规则化风险。网页中的收益与商业宣传不作为本策略盈利证据，发布方的约 1/3 胜率表述也不是审计胜率。
+    @informative("1d")
+    def populate_indicators_1d(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        return confirmed_structure(dataframe, self.pivot_radius)
 
-**模型推断**：最适合先写入此框架的不是把所有 ICT 名词叠加，而是一个单一、可证伪的设定：日线结构偏多，周初出现仍高于日线结构低点的回调，小时线恢复时尝试顺势。订单块、FVG、扫掠并未在字幕中给出完整定义，本版不伪造这些规则。
+    def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        dates = pd.to_datetime(df["date"], utc=True)
+        day = dates.dt.normalize()
+        week = day - pd.to_timedelta(dates.dt.dayofweek, unit="D")
+        df["mayne_week"] = week
+        df["week_low"] = df["low"].groupby(week).cummin()
+        df["week_open"] = df["open"].groupby(week).transform("first")
+        df["full_week_start"] = dates.groupby(week).transform("first").eq(week)
+        close_dates = dates + pd.Timedelta(hours=1)
+        df["early_week"] = (dates.dt.dayofweek <= 2) & (close_dates.dt.dayofweek <= 2)
+        df["recovery_high"] = df["high"].shift(1).rolling(self.recovery_hours).max()
+        df["week_high"] = df["high"].groupby(week).cummax()
+        df["recovery_low"] = df["low"].shift(1).rolling(self.recovery_hours).min()
+        return df
 
-**未知**：Mayne 的完整摆动点算法、实际进场触发、全部账户风控、真实成交分布和当前盈利能力。以下代码是 inspired research proxy，不是其授权系统、原版复刻或经过验证的可交易策略。
+    def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        df["enter_short"] = 0
+        df["enter_long"] = 0
+        df["enter_tag"] = ""
+        df["fw_stop"] = float("nan")
+        df["fw_entry_cap"] = float("nan")
+        if not self._pair_enabled(metadata.get("pair")):
+            return df
+        if not {"bull_structure_1d", "last_low_1d"}.issubset(df.columns):
+            return df  # Missing higher-timeframe data must not turn into permission.
+        cross = ((df["close"] > df["recovery_high"])
+                 & (df["close"].shift(1) <= df["recovery_high"].shift(1)))
+        candidate = (
+            df["full_week_start"] & df["early_week"]
+            & df["bull_structure_1d"].eq(1)
+            & (df["week_low"] > df["last_low_1d"])
+            & (df["week_low"] < df["week_open"])
+            & cross & (df["close"] > df["open"]) & (df["volume"] > 0)
+        ).fillna(False)
+        # First eligible candidate, not first fill: deterministic even if a guard rejects it.
+        first = candidate & candidate.groupby(df["mayne_week"]).cumsum().eq(1)
+        df.loc[first, "enter_long"] = 1
+        df.loc[first, "enter_tag"] = "mayne_weekly_hl_v1"
+        df.loc[first, "fw_stop"] = df.loc[first, "week_low"] * (1 - self.stop_buffer)
+        df.loc[first, "fw_entry_cap"] = df.loc[first, "close"] * (1 + self.entry_cap_buffer)
+        if {"bear_structure_1d", "last_high_1d"}.issubset(df.columns):
+            breakdown = ((df["close"] < df["recovery_low"])
+                         & (df["close"].shift(1) >= df["recovery_low"].shift(1)))
+            short_candidate = (df["full_week_start"] & df["early_week"] & df["bear_structure_1d"].eq(1)
+                               & (df["week_high"] < df["last_high_1d"])
+                               & (df["week_high"] > df["week_open"])
+                               & breakdown & (df["close"] < df["open"]) & (df["volume"] > 0)).fillna(False)
+            first_short = short_candidate & short_candidate.groupby(df["mayne_week"]).cumsum().eq(1)
+            df.loc[first_short, "enter_short"] = 1
+            df.loc[first_short, "enter_tag"] = "mayne_weekly_lh_v2"
+            df.loc[first_short, "fw_stop"] = df.loc[first_short, "week_high"] * (1 + self.stop_buffer)
+            df.loc[first_short, "fw_entry_cap"] = df.loc[first_short, "close"] * (1 - self.entry_cap_buffer)
+        # FrameworkStrategy.advise_entry applies plan encoding and direction checks.
+        return df
 
-## 2. 风格拆解：哪些能够复制
+    def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        dataframe["exit_long"], dataframe["exit_short"] = 0, 0
+        return dataframe
 
-| 风格／技巧 | 转为研究规则 | 不能直接量化或不能混用的内容 |
-|---|---|---|
-| 周／日线先决定方向 | 本版用已确认日线 HH＋HL 作为周线方向的较简洁代理 | 没有同时加入周线过滤；不能称为完整周日双周期系统 |
-| 捕捉周初更高低点 | UTC 周一至周三，周内已发生回调且仍守住日线结构低点 | 不是知道本周最终最低价，不预测周几必反弹 |
-| 小周期帮助执行 | 小时收盘突破此前 N 小时高点 | N 小时突破是研究者补充，不是本人披露参数 |
-| 先定义想法失效 | 止损设在截至当前的周内低点下方缓冲 | 框架可能因止损太宽／太窄拒绝，成交更优时也可能调整止损 |
-| 初学者先固定管理 | 以绑定止损为 R，在 2R 回调检查时请求全平 | 不是盘中触价必成交的静态止盈单 |
-| 区分交易和投资 | 只测试有止损的主动多头交易 | 不实现周期抄底、现货长期配置或资金费套利 |
-| 关注净收益、少做情绪干预 | 不加仓，不保本，不移动止损，不临场拼接其他交易员退出法 | 框架强制风控退出和最长持有仍优先 |
+    def strategy_exit(self, pair, trade, current_time, current_rate, last_row):
+        if _target_reached(trade, current_rate, self.target_r):
+            return "mayne_2R_short" if getattr(trade, "is_short", False) else "mayne_2R_long"
+        return None
+```
 
-## 3. 基本信息与不变边界
+### 配置覆盖模板（叠加于 `sync-v223` 对应 `user_data/config*.json`）
 
-策略类／文件：`TraderMayneWeeklyHL`／`user_data/strategies/TraderMayneWeeklyHL.py`。信号 1h，背景 1d；UTC 切日，周一 00:00 UTC 切周。只生成 BTC、ETH USDT 类交易对的多头候选，现有配置的五币白名单、dry_run、最多持仓与 FW_DEFAULTS 不变。所有币的日线订阅继续由父类保留，用于框架相关性控制。
+```json
+{
+  "strategy": "TraderMayneWeeklyHL",
+  "fw_limits": {
+    "risk_per_trade": null,
+    "max_open_risk": null,
+    "corr_threshold": null,
+    "max_hold_days": null
+  },
+  "fw_trade_direction": "both",
+  "fw_pair_directions": {}
+}
+```
 
-预期行为为数小时至数日的主动波段，**不是已测出的持有时长分布**。框架最长 30 天（仓库既有示例值）仍能强制退出，不增加“周五必平”规则。高周期结构逆转也不会额外抢先平仓，本版刻意先测试固定 stop／target 管理。
+> 注：以上 `fw_limits` 保留 `null`，运行前必须由用户按账户承受度与回测结果显式填写 `risk_per_trade` 与 `max_open_risk`；测试网配置（`config-testnet-*.json`）须保留 `"fw_testnet_only": true`，模拟配置（`config-sim-*.json`）须保留 `"fw_sim_only": true`。
 
-## 4. 仅使用已收盘数据的日线结构
+## 8. 证伪条件、未实现项与外部前提
 
-示例 pivot radius `p=2`：日线 t 收盘时，只检查候选 t−2；该候选高点须严格高于左右各两根的高点才确认摆动高，低点同理。相等的高／低不确认，避免平台随意选择平台区间中的某一天。
-
-代码在**确认当日**记录该事件，绝不把信号向历史候选日回填。最近两次已确认摆动高记 H1、H2，最近两次低记 L1、L2；方向允许条件为 H2>H1、L2>L1 且日线收盘>L2。不足两高两低时不允许交易。
-
-通过 Freqtrade `@informative("1d")` 合并日线：小时图不能提前看到当天未完成日线。日线在收盘后才可用，1h 23:00 这一根在结束时得到当日日线，与框架下一根开盘执行的时间顺序一致。测试检查合并可见时间与逐前缀稳定性。未把它等同于官方 G0。
-
-## 5. 周初回调与小时恢复触发
-
-每个 UTC 周从首根周一 00:00 小时 K 线开始累计 low，记 `week_low`；周开盘为该 K 的 open。只有数据中确实包含这根起始 K 的周才允许信号，避免历史片段从周三开始却冒充完整周内低点。
-
-本周累计 low < week_open 才算已经出现回调；week_low > 最近已确认日线 L2 才算“高于结构低点”。这只是对“更高低点”的可验证代理，不是声称已经知道本周最终的 higher low。
-
-小时触发：当前收盘严格高于**此前** `N=6` 根小时 high 的最大值、前一根收盘不高于它自己的前六根高点（新突破而非连续高位），当前 close>open 且 volume>0。需已合并的日线方向许可。信号 K 的开盘和收盘均在周一至周三内；周三 23:00 K 收盘已是周四，不算周初。周末最后一根也不能借收盘跨周偷进场。
-
-同币同周只发出**第一个合格候选**。注意是候选而非成交；若该候选被止损护栏、事件、相关性或资金拒绝，该周不补发。这个选择避免无限重复试错，代价是会漏掉后续更好的交易；是示例假设，不是 Mayne 规则。每次回测需加载该周起点及前置历史；实盘滚动窗口若覆盖不全则停止该周信号。
-
-## 6. 入场、止损及目标公式
-
-信号收盘后由引擎处理下一次入场，继承配置限价单；`fw_entry_cap=signal_close×(1+0.001)`，0.1% 是示例追价上限。价格高于上限可能不成交，挂单撤销／部分成交均由框架处理，策略不改订单状态。
-
-`fw_stop=week_low×(1−0.001)`，0.1% 为示例结构缓冲，绝对价格写在信号行，由父类封装进订单计划。框架按真实下单价／成交价重新检查 stop_min_pct–stop_max_pct，默认 0.8%–3% 是仓库既有示例值。太宽／太窄都不为产生交易而放宽规则。
-
-框架 `better_fill_policy=widen`、边界取整等逻辑可能改变实际绑定止损。**本版继承它，不宣称结构止损绝不移动**。相关诊断方案 stop_floor、fill_exit 应明确分开统计。目标用持仓 `stop_px` 的实际绑定值算：`target=actual_open+2×(actual_open−bound_stop)`。不使用杠杆放大后的百分比，不用最新信号替换旧持仓止损。
-
-由允许的 `strategy_exit()` 在 `current_rate>=target` 时返回全平原因 `mayne_2R`。这是价格 R 的触发条件，扣成本的净 R 不保证等于 2；不是交易所静态 TP 挂单，回测的回调采样、细周期、跳空和滑点会改变执行。没有采样到的盘中高点触价不能冒充已经止盈。父类止损、无效止损退出和最长持有先于策略退出。
-
-不覆盖 `custom_exit`、`custom_stoploss`、定仓、杠杆、成交回调等父类实现；不分批、不 DCA、不反向、不提前提保本。
-
-## 7. 风险与成本：交给框架，不能用 2R 掩盖总风险
-
-`framework_params={}`，所有仓位、杠杆和组合风险参数原样继承，不提供适合个人账户的杠杆建议。框架以权益、止损距离、往返成本和资金费预留计算名义规模，另受总在险风险、相关性与流动性执行限制。
-
-算例（模型推断，非建议）：入场 100、绑定止损 98，则毛价格 R=2，2R 触发价 104；若每单位往返成本 0.4，理想净盈亏分别为 +3.6 和 −2.4，净盈亏比仅 1.5。33.33% 只是不计成本、严格 +2/−1 的平衡胜率，实际所需胜率更高。
-
-BTC／ETH 相关性可能使第二笔候选被拒绝。五币默认白名单不等于插件会交易五币：另外三币信号永远为零，但仍提供父类订阅数据。没有单笔合格就忽略组合约束的例外。
-
-## 8. 参数登记与允许的后续比较
-
-| 项目 | v1 示例值／继承值 | 来源与测试边界 |
-|---|---|---|
-| confirmed pivot radius | 2 日 | 新增示例；后续 2／3，不能事后回填 |
-| 恢复突破窗口 | 6 小时 | 新增示例；后续 4／6／8／12 |
-| 结构止损缓冲 | 0.1% | 新增示例；后续 0／0.1%／0.2% |
-| 目标 | 2 个价格 R | 本人简化管理思想；具体实现为模型推断，v1 固定 |
-| 周初 | UTC 周一至周三 | 来源方经验＋研究时区定义；可做不限制日期的独立消融版本 |
-| 入场上限 | 信号 close 上方 0.1% | 新增示例；v1 固定 |
-| 启动历史 | 240 根小时＋日线提供的前置历史 | 工程示例，G0 与数据覆盖需核验 |
-| 其他风险／持有／事件参数 | FW_DEFAULTS 与配置原样 | 仓库既有示例，未验证适合本策略 |
-
-主要调参只开放 pivot、突破窗口、缓冲三项，候选最多 2×4×3=24 组（示例上限），所有尝试都登记。日期消融和退出变化另开想法，不能同一轮不断追加择优；±20% 稳健检查不能因离散整数四舍五入成同一个数就假称完成。
-
-## 9. 数据、样本外与研究门槛
-
-拟用公开 OKX 永续 UTC 1h、1d，细周期 5m；包含框架默认五币的日线数据，核心结果报告 BTC 与 ETH。拟测试 2022-01-01 至 2026-10-01（结束边界不含），先登记 2025-05-01 为样本外起点（约最后三成，示例设计），不依据收益移动日期。前置数据至少从 2021-01-01 下载。更晚上市币按实际可用历史处理，不补造缺失 K 线。
-
-交易数不足就写证据不足，低频策略不为凑 100 笔加入低质量信号。最后一段没有调参是回测之前的设计，不能把已看过的外部市场叙事称作完全未知的金融历史。
-
-保留 framework 声明的 `cost2x`、`delay1`、`stopslip` 全部压力方案；不降低 G0–G9。主证据用 portfolio，共享余额与相关性；单币×年份 matrix 只作诊断。PBO 至少两个实际不同的候选，首先沿用 base 与 stop_floor，若二者未产生不同交易则不能宣称有足够候选。
-
-该环境若没有行情或依赖，则只交付经过逻辑测试的插件与命令，不制造回测收益。官方 lookahead／recursive-analysis、真实组合回测、四周模拟与 G9 均是单独状态。
-
-## 10. 证伪条件与已知脆弱点
-
-- 扣费后期望不正、样本外失败、成本／延迟／止损滑点压力失败：不认为发现优势。
-- 周初过滤没有优于其他日期、收益只来自单一牛市或少数交易：其核心假设缺乏支持。
-- 日线确认延迟导致错过主要波段，或周内结构止损大多超过 3%：框架与设定可能不匹配，先报告拒绝率，不扩大护栏。
-- 信号基于小时 OHLCV，没有真实盘口、清算账户或订单流；不能把越界行为叫作已经验证的机构扫损。
-- 挂单漏单、部分成交保护缺口、资金费历史缺失、标记价格与成交价差异、跳空等由现有框架和交易引擎限制，见 docs/FRAMEWORK.md 与 docs/REFERENCE.md；stopslip 只作事后近似，不能替代这些仿真。
-- 2R 回调退出不等于静态止盈；应比较 1h 与 5m detail 的执行差异，不把差异藏掉。
-- 首候选策略依赖从周一开始的历史；重启与滚动窗口覆盖需在 G7 验证。
-
-## 11. 测试命令与交付状态
-
-见 `TESTING.md`：包括只读环境选择、想法／样本外登记、数据下载、G0、组合回测、verdict 和逐项状态。不得从命令说明直接跳到运行真实交易。
-
-策略来源、证据边界、参数、失败定义先冻结，再运行历史收益评估。单元测试通过只证明约定的逻辑，不证明正期望；任何回测数字必须来自框架输出。本文将由仓库规格要求的独立审查子 agent 对照实现核对。
+- **证伪条件：** 扣费及三项压力（`cost2x` / `delay1` / `stopslip`）后样本外期望 R ≤ 0；周初（周一至周三）过滤并不优于全周无过滤对照组；主要利润集中于单一牛市波段；或周内止损大多超过 `3%` 护栏导致有效样本严重不足（< 30 笔判“证据不足”）。
+- **未实现项：** 周线独立过滤、Order Block / FVG 识别、流动性扫掠微观确认、长期现货周期定投与资金费套利均不在本代码范围内。
+- **外部前提：** `sync-v223` 仍依赖本地新闻/事件采集（`S03_EVENTS_FILE` / `S03_NEWS_FILE`）、交易所测试网与动态市场可用性；Hyperliquid 仅返回最近 5,000 根历史 K 线且只支持限价止损；本文件不批准任何主网实盘运行。

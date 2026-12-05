@@ -1,68 +1,211 @@
-# Imre Gams 平衡区失败下破：OHLCV 代理研究规格 v1
+# ImreGamsAuctionProxy sync-v223 适配与部署移交包｜更新至 2026-12-05
 
-## v2：五币与可配置空头扩展（2026-11-01）
+**本次核对：** 2026-12-05 00:16 JST（Asia/Tokyo）。本文对照参考移交包结构，将 `trader-strategy-list` v2 中的 `ImreGamsAuctionProxy` 适配至 `freq-trader-framework` 的 `sync-v223` 分支。它不是 Imre Gams 本人的 AMT/期权组合体系，也不是已通过 G0–G9 验证的策略。
 
-本节取代下方 v1 的固定 BTC/ETH 与只做多限制；原研究报告保留原始证据，不能把它当作新增空头规则的来源。
+## 1. 范围与重要边界
 
-- **用户设定**：默认 BTC、ETH、SOL、BNB、HYPE USDT 永续，由 `exchange.pair_whitelist` 完整名称列表统一控制。删去关闭、追加扩充；空列表关闭全部。交易所是否有该合约须核验，新增币使用框架 `_default` 保守估算。
-- **用户设定**：`fw_trade_direction` 为 `both`（默认）、`long` 或 `short`，只影响新开仓，已有仓位正常离场；同一合约不同时持有多空。两方向冲突时不入场。
-- **模型推断／示例值，未经市场验证**：前24小时平衡区与效率过滤不变；当前刺破区间上沿后阴线收回，收盘在上部35%且高于冻结中点，放量>=1.2倍；向中点空间至少1.5倍止损距离。止损=当前高点×1.001；最低卖价=close×0.999；冻结中点写入计划，价格下到该点全平或24小时退出。
-- **用户设定**：支持 `fw_pair_directions` 按币种覆盖全局方向，例如 `{"HYPE/USDT:USDT":"long"}`；未写的币沿用全局。
-- 多头规则保留；空头真实止损在入场上方、盈利方向向下。资金费按成本保守处理，不假定空单一定收到资金费。开仓前由双向框架检查止损、预算、相关性、事件和最低卖价；风险阈值与3项压力情景不放宽。
-- Freqtrade 固定2026.10、Python>=3.12，必须安装新版双向框架；旧3fe6153基线不能执行本版空单。所有新方向/新币均需单独登记并完成G0-G9，不能继承v1收益或验证结论。
+- **目标：** 让另一个 agent 或运维人员在获授权的 `freq-trader-framework`（`sync-v223`）环境中，完整重建 `ImreGamsAuctionProxy` 的平衡区效率过滤、冻结中点回归退出、适配改动与部署约束。
+- **策略定位与边界：** 源文件自述为 **OHLCV balanced-range reclaim proxy. No L2, options, gamma or participant inference**（`imre_gams/docs/RESEARCH.md` 与 `STRATEGY.md`）。本代理仅保留“1 小时线前 24 小时平衡区（宽度 ≤ 4%、方向效率比 ≤ 0.25）+ 刺破区边界后放量收回至边缘 35% 区域内 + 到冻结中点毛空间 ≥ 1.5R + 到达冻结中点或 24 小时退出”的 OHLCV 均值回归代理；**未实现**真实参与方约束分析、Volume Profile POC/Value Area、L2 吸收、期权卖保险组合、Dealer Gamma 与期货跨品种对冲。所有数值均为**未验证示例值**。
+- **不含凭据与状态：** 不含 API 密钥、私钥、SQLite 数据库或实时持仓状态。
+
+## 2. 当前状态与 sync-v223 适配对照（非运行中快照）
+
+**当前运行状态：** 本策略当前**尚未部署运行**。从 `trader-strategy-list` v2 迁移至 `sync-v223` 的接口对照如下：
+
+| 对比项 | 原 `trader-strategy-list` v2（`e79e10fe`） | `sync-v223` 适配状态与改动 | 证据类型 |
+|---|---|---|---|
+| 策略类与周期 | `ImreGamsAuctionProxy`（`1h` 主周期） | 保持不变（`startup_candle_count=100`，`can_short=True`）；父类仍订阅全白名单 `1d` 数据用于相关性检查 | 已核验事实 |
+| `target_reached` / `decode_plan` 导入 | 顶部导入 `target_reached, decode_plan` | **`sync-v223` 已移除 `target_reached`**：已从 import 中删除；`decode_plan` 在 `sync-v223` `framework_base.py` 保留并兼容 `u=imre_mid:...` | 已核验事实 |
+| `self.pair_enabled` | 调用父类 `self.pair_enabled(...)` | **`sync-v223` 无此方法**：改为 `_pair_enabled()`，支持静态白名单与全市场动态白名单 | 已核验事实 |
+| `self.filter_entry_signals` | 末尾调用 `self.filter_entry_signals(df, metadata)` | **`sync-v223` 无此方法**：直接返回 `df`，由 `FrameworkStrategy.advise_entry()` 将 `imre_mid:<value>` 写入 `enter_tag` 的 `u=` 字段 | 已核验事实 |
+| 风险限制 `fw_limits` | 依赖 `FW_DEFAULTS` | **`sync-v223` 必填**：必须显式填写 `risk_per_trade` 与 `max_open_risk` | 已核验事实 |
+
+## 3. 运行机制
+
+### 信号与退出
+
+- **平衡与低效率过滤（`balance_hours = 24`）：** 基于此前 `24` 根 `1h` K 线（`shift(1)`）计算 `range_top`、`range_bottom`、`range_mid`、`range_width = (top - bottom) / mid`，要求 `0 < range_width <= 0.04`；方向效率比 `efficiency = abs(close[t-1] - close[t-25]) / Σ|Δclose|[t-24:t-1] <= 0.25`。
+- **多头收回：** `low < range_bottom`、`close > range_bottom`、`close < range_mid` 且 `close <= range_bottom + 0.35 × (range_top - range_bottom)`、`close > open`、`volume > 1.2 × prior_volume`；`fw_stop = low × 0.999`，要求到 `range_mid` 毛空间 `>= 1.5 × (close - fw_stop)`。`enter_tag` 写入 `imre_mid:<range_mid>`，`fw_entry_cap = close × 1.001`。
+- **空头拒绝（研究扩展）：** `high > range_top`、`close < range_top`、`close > range_mid` 且在顶部 35% 区域内收阴放量 `> 1.2×`；`fw_stop = high × 1.001`，`fw_entry_cap = close × 0.999`，到 `range_mid` 空间 `>= 1.5R`。
+- **退出：** `strategy_exit()` 读取订单计划 `u=imre_mid:<target>` 冻结中点，价格到达返回 `imre_frozen_midpoint`（绝不随后续区间漂移）；持有满 `24` 小时返回 `imre_example_time_limit`。具体以第 7 节源码为准。
+
+### 风控、定仓与输入
+
+- **必填风控（`fw_limits`）：** 须在配置中设定 `risk_per_trade` 与 `max_open_risk`。
+- **假平衡突破尾部风险：** 宏观新闻驱动单边突破前常呈低效率震荡，且该代理在平衡区边缘逆势接回，须严格依赖 `sync-v223` 宏观事件窗口守卫（`S03_EVENTS_FILE`）与新闻守卫（`S03_NEWS_FILE`），并在回测时重点排查下跌趋势中的尾部亏损是否吞噬均值回归小赢。
+- **下单方式：** 默认 `fw_entry.mode = "auto"` 下走 `taker` 执行（受 `fw_entry_cap` 保护）。
+
+### 启动审计、执行记录与信号新鲜度
+
+- 沿用 `sync-v223` `fw_ops.py` 审计与执行记录；保留 `cost2x`、`delay1`、`stopslip` 压力方案及 `--timeframe-detail 1m` 回测粒度。
+
+## 4. 环境、部署与安全适配顺序
+
+1. 检出 `freq-trader-framework` `sync-v223`（Python `>= 3.12`、Freqtrade `2026.10`）。
+2. 复制第 7 节 `ImreGamsAuctionProxy.py` 到 `user_data/strategies/`。
+3. 登记研究想法与样本外起点，对比“有效率过滤 vs 无效率过滤”基线，运行 `s03ft research g0` 与 `portfolio`。
+4. 测试网/模拟盘前核对 `fw_limits` 与事件日历守卫。
+
+```bash
+s03ft doctor --research
+s03ft lab idea add --title "ImreGamsAuctionProxy-sync-v223" \
+  --hypothesis "效率比<=0.25的24h平衡区边界失败突破向冻结中点回归具有正期望" \
+  --mechanism "低方向效率震荡区间的假突破均值回归" \
+  --falsification "环境过滤不改善无过滤基线、单边行情尾部亏损吞噬小赢或压力方案失败" \
+  --source imre_gams --ref "packs/imre_gams/docs/STRATEGY.md"
+s03ft research g0 --timerange 20250101-
+```
+
+## 5. 成交事件与通知接口
+
+- 接入 `sync-v223` 的 `monitor/run_monitor.py` 与 `S03_EXEC_LOG`；按交易所区分 `USDT` / `USDC`，记录 `imre_frozen_midpoint` 与 `imre_example_time_limit` 离场占比。
+
+## 6. 依赖清单与文件校验（sync-v223 基线）
+
+| 文件 | SHA-256 |
+|---|---|
+| `user_data/strategies/ImreGamsAuctionProxy.py`（本文第 7 节适配版） | `7e6cf562262487fe273cd1261f28d2231a52dc7eafc71bad234dd665b2985c5c` |
+| `user_data/strategies/framework_base.py`（`sync-v223`） | `97478ff5ff60ec387793752356777d29f14ccbab53ac0bac5dc6354ebb624088` |
+| `user_data/strategies/fw_assets.py`（`sync-v223`） | `652b27f26a5e1152ce516c612a1c1606cf1bf61e5822f36e1cb846ae0954470a` |
+| `user_data/strategies/fw_entry.py`（`sync-v223`） | `9e303bf69823cc40d433901ba0b9665a75dc57d0f3e8d2941c76a099747f1db7` |
+| `user_data/strategies/fw_ops.py`（`sync-v223`） | `9957ba441834076d2f2d1b82b57b76ca93c5e51d1535616648dd37406936969e` |
+| `user_data/strategies/fw_venue.py`（`sync-v223`） | `2328ddbb51a11529973a8fc71989f662450acafab01ac90fb757e4ed6be1035f` |
+| `user_data/config.json`（`sync-v223`） | `0ba4ce10399d890c004f42a5133a5e6f1d1c59d0ac01b34a367e46c9e62b79b9` |
+
+## 7. 精确代码与配置模板附录（sync-v223 适配版）
+
+### 策略源码：`user_data/strategies/ImreGamsAuctionProxy.py`
+
+```python
+"""OHLCV balanced-range reclaim proxy adapted for freq-trader-framework sync-v223.
+
+No L2, options, gamma or participant inference; unvalidated research proxy.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+import numpy as np
+import pandas as pd
+from pandas import DataFrame
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from framework_base import FrameworkStrategy, decode_plan  # noqa: E402
 
 
-## v1 多头规格存档（历史，不适用本版币种及方向限制）
+class ImreGamsAuctionProxy(FrameworkStrategy):
+    timeframe = "1h"
+    startup_candle_count = 100
+    can_short = True
+    framework_params = {}
+    balance_hours = 24
+    max_width = 0.04
+    max_efficiency = 0.25
+    lower_zone = 0.35
+    volume_multiple = 1.2
+    minimum_rr = 1.5
+    stop_buffer = 0.001
+    max_hours = 24
 
+    def _pair_enabled(self, pair: str | None) -> bool:
+        """Static whitelist when non-empty; allow dynamic pairlists (e.g. VolumePairList) when empty."""
+        if not pair:
+            return False
+        config = getattr(self, "config", None) or {}
+        exchange = config.get("exchange") or {}
+        whitelist = exchange.get("pair_whitelist") or []
+        return pair in whitelist if whitelist else True
 
-日期 2026-11-01；框架基线 `3fe6153ccec5eb0598ce3dbf2e38ea0bc79ce90c`，Freqtrade 2026.9。想法键 imre_gams；安装后生成实际登记 id。所有新增阈值为**示例值，未经市场验证**。
+    def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        n = self.balance_hours
+        df["range_top"] = df["high"].shift(1).rolling(n).max()
+        df["range_bottom"] = df["low"].shift(1).rolling(n).min()
+        df["range_mid"] = (df["range_top"] + df["range_bottom"]) / 2
+        df["range_width"] = (df["range_top"] - df["range_bottom"]) / df["range_mid"]
+        path = df["close"].diff().abs().shift(1).rolling(n).sum()
+        displacement = (df["close"].shift(1) - df["close"].shift(n + 1)).abs()
+        df["efficiency"] = (displacement / path.replace(0, np.nan)).where(path != 0, 0)
+        df["prior_volume"] = df["volume"].shift(1).rolling(20).mean()
+        return df
 
-## 研究立场与不能复刻的部分
+    def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        df = dataframe.copy()
+        df["enter_short"] = 0
+        df["enter_long"], df["enter_tag"] = 0, ""
+        df["fw_stop"], df["fw_entry_cap"] = np.nan, np.nan
+        if not self._pair_enabled(metadata.get("pair")):
+            return df
+        stop = df["low"] * (1 - self.stop_buffer)
+        room = df["range_mid"] - df["close"]
+        risk = df["close"] - stop
+        cond = ((df["range_width"] > 0) & (df["range_width"] <= self.max_width)
+                & (df["efficiency"] <= self.max_efficiency)
+                & (df["low"] < df["range_bottom"]) & (df["close"] > df["range_bottom"])
+                & (df["close"] < df["range_mid"])
+                & (df["close"] <= df["range_bottom"] + self.lower_zone * (df["range_top"] - df["range_bottom"]))
+                & (df["close"] > df["open"]) & (df["volume"] > 0)
+                & (df["volume"] > df["prior_volume"] * self.volume_multiple)
+                & (risk > 0) & (room >= self.minimum_rr * risk))
+        df.loc[cond, "enter_long"] = 1
+        df.loc[cond, "enter_tag"] = df.loc[cond, "range_mid"].map(lambda x: f"imre_mid:{x:.10g}")
+        df.loc[cond, "fw_stop"] = stop[cond]
+        df.loc[cond, "fw_entry_cap"] = df.loc[cond, "close"] * 1.001
+        short_stop = df["high"] * (1 + self.stop_buffer)
+        short_risk = short_stop - df["close"]
+        short_room = df["close"] - df["range_mid"]
+        short = ((df["range_width"] > 0) & (df["range_width"] <= self.max_width)
+                 & (df["efficiency"] <= self.max_efficiency)
+                 & (df["high"] > df["range_top"]) & (df["close"] < df["range_top"])
+                 & (df["close"] > df["range_mid"])
+                 & (df["close"] >= df["range_top"] - self.lower_zone * (df["range_top"] - df["range_bottom"]))
+                 & (df["close"] < df["open"]) & (df["volume"] > 0)
+                 & (df["volume"] > df["prior_volume"] * self.volume_multiple)
+                 & (short_risk > 0) & (short_room >= self.minimum_rr * short_risk))
+        df.loc[short, "enter_short"] = 1
+        df.loc[short, "enter_tag"] = df.loc[short, "range_mid"].map(lambda x: f"imre_mid:{x:.10g}")
+        df.loc[short, "fw_stop"] = short_stop[short]
+        df.loc[short, "fw_entry_cap"] = df.loc[short, "close"] * 0.999
+        # FrameworkStrategy.advise_entry applies plan encoding and direction checks.
+        return df
 
-**来源方观点**：先识别平衡与价格发现，再选回归或趋势战术；寻找其他参与者因约束必须行动的机会；订单流用于检查努力是否推动结果。他还讨论期权结构及期货对冲，不能归成一条简单价格信号。证据 L183–305、L363–539、L2124–2140、L1751–1938 见 RESEARCH.md。
+    def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        dataframe["exit_long"], dataframe["exit_short"] = 0, 0
+        return dataframe
 
-**模型推断**：框架只支持多头方向单，本版仅实现“平衡时，下边界突破失败，向区间内部回归”的 OHLCV 代理。不能以 K 线证明真正吸收、冰山、机构身份、做市商 Gamma 方向、对冲强迫行为或拍卖公平价值。range midpoint 不是 volume profile 的 POC，也不是完整 AMT 价值区。
+    def strategy_exit(self, pair, trade, current_time, current_rate, last_row):
+        plan = decode_plan(trade.enter_tag)
+        if plan is not None and plan.get("user", "").startswith("imre_mid:"):
+            try:
+                target = float(plan["user"].split(":", 1)[1])
+            except (ValueError, IndexError):
+                target = float("nan")
+            if math.isfinite(target) and ((-1 if getattr(trade, "is_short", False) else 1) * (target - trade.open_rate) > 0) and ((-1 if getattr(trade, "is_short", False) else 1) * (current_rate - target) >= 0):
+                return "imre_frozen_midpoint"
+        if current_time - trade.open_date_utc >= pd.Timedelta(hours=self.max_hours):
+            return "imre_example_time_limit"
+        return None
+```
 
-**未知／未实现**：逐笔成交、Level 2、逐订单撤补、期权链、真实持仓符号、组合保证金与 Delta/Gamma。没有实现他的卖保险组合、不设单腿止损的组合管理、新闻瞬间抢单或做空；不得以当前代理的回测评估这些未实现方法。
+### 配置覆盖模板（叠加于 `sync-v223` 对应 `user_data/config*.json`）
 
-## 数据与环境分类
+```json
+{
+  "strategy": "ImreGamsAuctionProxy",
+  "fw_limits": {
+    "risk_per_trade": null,
+    "max_open_risk": null,
+    "corr_threshold": null,
+    "max_hold_days": null
+  },
+  "fw_trade_direction": "both",
+  "fw_pair_directions": {}
+}
+```
 
-类 ImreGamsAuctionProxy，1h，UTC；精确 BTC/USDT:USDT 与 ETH/USDT:USDT，多头；所有输入都是完成小时 OHLCV。父类回调、日线订阅、组合相关性、风险金额、事件与压力方案不变。`framework_params={}`。
+## 8. 证伪条件、未实现项与外部前提
 
-在当前信号前 24 根 high/low 定义范围 top、bottom、midpoint；范围宽度 `(top-bottom)/midpoint≤4%`。以此前 24 小时价格路径定义效率比：`abs(close[t−1]−close[t−25]) / Σ(abs(close差))[t−24:t−1]`，不超过 0.25 才暂称“价格平衡代理”。零路径长度按效率零处理，但范围也必须大于零。该分类只描述走势几何，不能等同严格有效市场理论。
-
-## 入场
-
-当前 low<此前 bottom，当前 close>bottom，close<midpoint，并且 close 不高于 bottom+0.35×(top−bottom)，close>open、volume>此前 20 小时平均成交量×1.2。当前收盘后才能知道下破失败，不提前在最低点成交。
-
-`fw_stop=current_low×0.999`，`fw_entry_cap=current_close×1.001`。到冻结 midpoint 的毛空间至少为当前 close 到初始结构止损距离的 1.5 倍才发候选；这是未计成本的示例筛选，不能宣称净盈亏比合格。低于或超出框架既有止损护栏时仍由框架拒绝，不为平衡回归特设更大风险。
-
-信号 tag 保存 `imre_mid:<当时 midpoint>`，父类将其封装为订单计划 user 字段。以后区间滚动不能改变旧持仓目标。无真目标／无框架计划时不得凭最新图重算。无需重新加载外部文件，所有数据从 OHLCV 得到，避免研究指纹遗漏外部侧载流。
-
-## 退出与执行
-
-允许的 strategy_exit 钩子解析订单计划里的冻结 midpoint，在当前回调价达到它时请求全平；24 小时后仍未完成则按示例时间退出。两者都服从父类异常退出、绝对止损和最长持有。不给独立无止损仓位，不覆盖 custom_exit，不分批、不 DCA、不做空。
-
-回调不是交易所静态目标单，小时回测可能没有采样到盘中高点。若实际成交较信号价不同，1.5 倍筛选不代表真实净收益风险比；费用、资金费和退出滑点必须进入真实结果。借鉴的是先选环境再参与，不是所有下破后都会回归。
-
-## 参数登记
-
-| 参数 | v1 示例 | 待验证的含义 |
-|---|---|---|
-| 范围／效率窗口 | 24 小时 | 自定义短期平衡代理 |
-| 范围最大宽度 | 4% | 与标的波动关系待检验 |
-| 效率比上限 | 0.25 | 低方向效率不证明没有新信息 |
-| 下部位置 | bottom+35%范围 | 避免回归空间已经耗尽 |
-| 成交放大 | 前20小时均量×1.2 | 聚合成交不是订单方向 |
-| 毛空间／风险 | ≥1.5 | 筛选示例，净值仍需扣成本 |
-| 缓冲／追价 | 各0.1% | 示例，仍受框架护栏 |
-| 时间退出 | 24小时 | 研究补充，不是本人固定持有 |
-| 启动历史 | 100小时 | 有限滚动窗口一致性需测 |
-
-本轮冻结阈值后，最多只比较范围窗口、效率阈值、位置阈值三项的少量预先登记组合，不能无限搜索历史均值回归。趋势延续和期权策略必须另开设定、单独研究，不把收益最优部分拼接。
-
-## 证伪与验证边界
-
-真实价格发现也会先呈现低效率震荡，假平衡可在消息后被单向冲破；市场碎片化与不同交易量单位会影响阈值。若环境过滤不改善同一失败下破基线、下跌趋势里的尾部亏损吞噬小赢、样本外或全部压力不合格，即不能认为形成优势。
-
-测试正向回区间、趋势效率过高、没有真正越界、成交不足、目标空间不足、冻结目标随订单不变、24小时退出、前缀与未来扰动、精确品种与框架继承。市场 G0、样本外、资金费、组合约束和 G1–G9 均未由单元测试完成。见 TESTING.md 和 VALIDATION.md。
+- **证伪条件：** 效率比过滤不优于无过滤基线；均值回归小赢被趋势突破尾部亏损吞噬；样本外或压力方案失败。
+- **未实现项：** 期权卖保险组合、Dealer Gamma、组合保证金、L2 订单流与趋势跟随子系统未实现。
+- **外部前提：** 同 `sync-v223` 要求；本文件不批准任何主网实盘。
